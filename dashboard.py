@@ -148,11 +148,10 @@ div[data-baseweb="select"] > div {
 @st.cache_data
 def load_data():
 
-    base_dir = Path(__file__).resolve().parent
+    from pathlib import Path
 
-    data_file = base_dir / "output" / "cleaned_ecommerce.csv"
-
-    df = pd.read_csv(data_file)
+    BASE_DIR = Path(__file__).resolve().parent
+    df = pd.read_csv(BASE_DIR / "cleaned_ecommerce.csv")
 
     df["order_date"] = pd.to_datetime(
         df["order_date"], errors="coerce"
