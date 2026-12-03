@@ -13,6 +13,8 @@ from sklearn.metrics import (
 )
 
 
+BASE_DIR = Path(__file__).resolve().parent
+
 DATA_FILES = [
     BASE_DIR / "cleaned_ecommerce.csv",
     BASE_DIR / "output" / "cleaned_ecommerce.csv",
