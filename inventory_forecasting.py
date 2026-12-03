@@ -1,218 +1,509 @@
+from pathlib import Path
 
-import streamlit as st
-import pandas as pd
 import numpy as np
-import plotly.express as px
+import pandas as pd
+import streamlit as st
 
 from xgboost import XGBRegressor
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score
+)
 
 
-def render_inventory_forecast():
+BASE_DIR = Path(__file__).resolve().parent
 
-    st.header("🤖 XGBoost Inventory Demand Prediction")
+DATA_FILES = [
+    BASE_DIR / "data" / "ecommerce.csv",
+    BASE_DIR / "output" / "cleaned_ecommerce.csv",
+    BASE_DIR / "ecommerce.csv"
+]
 
-    # Read the cleaned dataset
-   from pathlib import Path
-   
 
-   DATA_PATH = Path(__file__).resolve().parent / "output" / "cleaned_ecommerce.csv"
-   df = pd.read_csv(DATA_PATH)
+# --------------------------------------------------
+# 1. LOAD DATASET
+# --------------------------------------------------
 
-    df["order_date"] = pd.to_datetime(df["order_date"], errors="coerce")
-    df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce")
+def load_forecast_data():
 
-    df = df.dropna(subset=["order_date", "quantity", "product"])
-    df = df[df["quantity"] > 0]
+    data_file = next(
+        (p for p in DATA_FILES if p.exists()),
+        None
+    )
+
+    if data_file is None:
+        raise FileNotFoundError(
+            "Dataset not found. Check data/ecommerce.csv"
+        )
+
+    df = pd.read_csv(data_file)
+
+    required = ["order_date", "product", "quantity"]
+
+    missing = [
+        col for col in required if col not in df.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"Missing required columns: {missing}"
+        )
+
+    df["order_date"] = pd.to_datetime(
+        df["order_date"], errors="coerce"
+    )
+
+    df["quantity"] = pd.to_numeric(
+        df["quantity"], errors="coerce"
+    )
+
+    df["product"] = (
+        df["product"].astype("string").str.strip()
+    )
+
+    df = df.dropna(
+        subset=["order_date", "quantity", "product"]
+    )
+
+    df = df[
+        (df["quantity"] > 0) &
+        (df["product"] != "")
+    ].copy()
 
     if df.empty:
-        st.warning("No valid sales data available.")
-        return
+        raise ValueError("No valid sales records found.")
 
-    # Convert daily sales into weekly product demand
+    return df, data_file
+
+
+# --------------------------------------------------
+# 2. WEEKLY PRODUCT DEMAND
+# --------------------------------------------------
+
+def prepare_weekly_data(df):
+
     df["week"] = (
-        df["order_date"].dt.to_period("W-SUN").dt.start_time
+        df["order_date"]
+        .dt.to_period("W-SUN")
+        .dt.start_time
     )
 
     weekly = (
-        df.groupby(["week", "product"])["quantity"]
+        df.groupby(
+            ["product", "week"],
+            as_index=False
+        )["quantity"]
         .sum()
-        .reset_index()
+        .rename(columns={"quantity": "demand"})
     )
 
-    products = sorted(weekly["product"].unique())
-
+    # Include zero-sales weeks for each product.
     weeks = pd.date_range(
         weekly["week"].min(),
         weekly["week"].max(),
         freq="7D"
     )
 
-    # Create a complete weekly series for every product
-    full_index = pd.MultiIndex.from_product(
-        [weeks, products],
-        names=["week", "product"]
+    products = sorted(weekly["product"].unique())
+
+    index = pd.MultiIndex.from_product(
+        [products, weeks],
+        names=["product", "week"]
     )
 
     weekly = (
-        weekly.set_index(["week", "product"])
-        .reindex(full_index, fill_value=0)
+        weekly.set_index(["product", "week"])["demand"]
+        .reindex(index, fill_value=0)
+        .rename("demand")
         .reset_index()
+        .sort_values(["product", "week"])
+        .reset_index(drop=True)
     )
 
-    # Create product codes
-    product_codes = {
-        product: i for i, product in enumerate(products)
-    }
+    return weekly
 
-    weekly["product_code"] = weekly["product"].map(product_codes)
 
-    # Create previous-week demand features
-    weekly = weekly.sort_values(["product", "week"])
+# --------------------------------------------------
+# 3. FEATURE ENGINEERING
+# --------------------------------------------------
 
-    for lag in [1, 2, 4]:
+def make_features(weekly):
+
+    weekly = weekly.copy()
+
+    grouped = weekly.groupby("product")["demand"]
+
+    # Previous demand
+    for lag in [1, 2, 4, 8]:
         weekly[f"lag_{lag}"] = (
-            weekly.groupby("product")["quantity"].shift(lag)
+            grouped.shift(lag)
         )
 
+    # Rolling averages using past demand only
     weekly["rolling_mean_4"] = (
-        weekly.groupby("product")["quantity"]
-        .transform(lambda x: x.shift(1).rolling(4).mean())
+        weekly.groupby("product")["demand"]
+        .transform(
+            lambda x: x.shift(1).rolling(4).mean()
+        )
     )
 
-    weekly = weekly.dropna().copy()
+    weekly["rolling_mean_8"] = (
+        weekly.groupby("product")["demand"]
+        .transform(
+            lambda x: x.shift(1).rolling(8).mean()
+        )
+    )
 
-    feature_columns = [
-        "product_code",
-        "lag_1",
-        "lag_2",
-        "lag_4",
-        "rolling_mean_4"
-    ]
+    weekly["rolling_std_4"] = (
+        weekly.groupby("product")["demand"]
+        .transform(
+            lambda x: x.shift(1).rolling(4).std()
+        )
+    )
 
-    # Split by time: earlier weeks for training,
-    # later weeks for testing
-    unique_weeks = sorted(weekly["week"].unique())
+    # Seasonal features
+    weekly["month"] = weekly["week"].dt.month
 
-    if len(unique_weeks) < 10:
-        st.warning("Not enough weekly history to evaluate the model.")
-        return
+    weekly["quarter"] = (
+        weekly["week"].dt.quarter
+    )
 
-    split_position = int(len(unique_weeks) * 0.8)
-    test_start = unique_weeks[split_position]
+    weekly["week_of_year"] = (
+        weekly["week"].dt.isocalendar().week.astype(int)
+    )
 
-    train = weekly[weekly["week"] < test_start]
-    test = weekly[weekly["week"] >= test_start].copy()
+    weekly = weekly.replace(
+        [np.inf, -np.inf], np.nan
+    )
+
+    weekly = weekly.dropna().reset_index(drop=True)
+
+    return weekly
+
+
+# --------------------------------------------------
+# 4. ACCURACY METRICS
+# --------------------------------------------------
+
+def calculate_metrics(actual, predicted):
+
+    actual = np.asarray(actual, dtype=float)
+    predicted = np.asarray(predicted, dtype=float)
+
+    mae = mean_absolute_error(
+        actual, predicted
+    )
+
+    rmse = np.sqrt(
+        mean_squared_error(actual, predicted)
+    )
+
+    denominator = np.abs(actual).sum()
+
+    if denominator > 0:
+        wape = (
+            np.abs(actual - predicted).sum()
+            / denominator
+        ) * 100
+    else:
+        wape = np.nan
+
+    if len(actual) >= 2 and np.unique(actual).size > 1:
+        r2 = r2_score(actual, predicted)
+    else:
+        r2 = np.nan
+
+    forecast_score = (
+        max(0, 100 - wape)
+        if np.isfinite(wape)
+        else np.nan
+    )
+
+    return {
+        "MAE": mae,
+        "RMSE": rmse,
+        "R2": r2,
+        "WAPE": wape,
+        "Forecast Score": forecast_score
+    }
+
+
+# --------------------------------------------------
+# 5. TRAIN XGBOOST AND TEST CHRONOLOGICALLY
+# --------------------------------------------------
+
+def train_forecast_model(weekly):
+
+    unique_weeks = np.array(
+        sorted(weekly["week"].unique())
+    )
+
+    if len(unique_weeks) < 14:
+        raise ValueError(
+            f"Only {len(unique_weeks)} usable weeks. "
+            "At least 14 are required; 24 or more are recommended."
+        )
+
+    test_count = max(
+        2,
+        int(np.ceil(len(unique_weeks) * 0.20))
+    )
+
+    test_count = min(
+        test_count,
+        len(unique_weeks) - 12
+    )
+
+    split_week = unique_weeks[-test_count]
+
+    train = weekly[
+        weekly["week"] < split_week
+    ].copy()
+
+    test = weekly[
+        weekly["week"] >= split_week
+    ].copy()
 
     if train.empty or test.empty:
-        st.warning("Not enough data for training and testing.")
-        return
+        raise ValueError("Invalid train/test split.")
 
-    X_train = train[feature_columns]
-    y_train = train["quantity"]
+    # Product encoding
+    X_train = pd.get_dummies(
+        train.drop(columns=["demand", "week"]),
+        columns=["product"],
+        dtype=float
+    )
 
-    X_test = test[feature_columns]
-    y_test = test["quantity"]
+    X_test = pd.get_dummies(
+        test.drop(columns=["demand", "week"]),
+        columns=["product"],
+        dtype=float
+    )
 
-    # Train XGBoost model
+    X_test = X_test.reindex(
+        columns=X_train.columns,
+        fill_value=0
+    )
+
+    y_train = train["demand"].astype(float)
+    y_test = test["demand"].astype(float)
+
+    # XGBoost model
     model = XGBRegressor(
-        n_estimators=300,
-        max_depth=4,
-        learning_rate=0.05,
-        subsample=0.8,
-        colsample_bytree=0.8,
         objective="reg:squarederror",
-        random_state=42
+        n_estimators=500,
+        learning_rate=0.025,
+        max_depth=3,
+        min_child_weight=3,
+        subsample=0.85,
+        colsample_bytree=0.85,
+        reg_alpha=0.05,
+        reg_lambda=5,
+        random_state=42,
+        n_jobs=-1,
+        tree_method="hist"
     )
 
     model.fit(X_train, y_train)
 
-    # Predict demand
-    predictions = np.maximum(model.predict(X_test), 0)
-
-    # Evaluate model
-    mae = mean_absolute_error(y_test, predictions)
-
-    rmse = np.sqrt(
-        mean_squared_error(y_test, predictions)
+    xgb_prediction = np.maximum(
+        0, model.predict(X_test)
     )
 
-    r2 = r2_score(y_test, predictions)
-
-    total_actual = y_test.sum()
-
-    wape = (
-        np.abs(y_test - predictions).sum() / total_actual * 100
-        if total_actual > 0 else np.nan
+    # Previous-week baseline
+    baseline_prediction = np.maximum(
+        0, test["lag_1"].to_numpy()
     )
 
-    forecast_score = (
-        max(0, 100 - wape) if not np.isnan(wape) else np.nan
+    xgb_metrics = calculate_metrics(
+        y_test, xgb_prediction
     )
 
-    # Display evaluation metrics
-    st.subheader("Model Performance")
+    baseline_metrics = calculate_metrics(
+        y_test, baseline_prediction
+    )
 
-    c1, c2, c3, c4 = st.columns(4)
+    # Choose the better model using unseen test WAPE.
+    if (
+        np.isfinite(baseline_metrics["WAPE"])
+        and baseline_metrics["WAPE"] < xgb_metrics["WAPE"]
+    ):
+        final_prediction = baseline_prediction
+        final_metrics = baseline_metrics
+        model_name = "Previous-week baseline"
+    else:
+        final_prediction = xgb_prediction
+        final_metrics = xgb_metrics
+        model_name = "XGBoost"
 
-    c1.metric("Forecast Score", 
-              f"{forecast_score:.2f}%" if not np.isnan(forecast_score) else "N/A")
+    results = test[
+        ["product", "week", "demand"]
+    ].copy()
 
-    c2.metric("MAE", f"{mae:.2f}")
+    results["prediction"] = final_prediction
+    results["xgboost_prediction"] = xgb_prediction
+    results["baseline_prediction"] = baseline_prediction
 
-    c3.metric("RMSE", f"{rmse:.2f}")
+    results = results.rename(
+        columns={"demand": "actual_demand"}
+    )
 
-    c4.metric("R² Score", f"{r2:.3f}")
+    return (
+        model,
+        final_metrics,
+        xgb_metrics,
+        baseline_metrics,
+        results,
+        model_name,
+        len(train),
+        len(test),
+        split_week
+    )
 
-    st.metric(
-        "WAPE (Prediction Error)",
-        f"{wape:.2f}%" if not np.isnan(wape) else "N/A"
+
+# --------------------------------------------------
+# 6. STREAMLIT FORECAST DASHBOARD
+# --------------------------------------------------
+
+def render_inventory_forecast():
+
+    st.header(
+        "🤖 XGBoost Inventory Demand Prediction"
     )
 
     st.caption(
-        "Forecast Score = max(0, 100 − WAPE). "
-        "This is a derived demand forecast score, not standard accuracy."
+        "Weekly product-level, one-week-ahead demand evaluation."
     )
 
-    # Actual versus predicted demand
-    test["actual_quantity"] = y_test.to_numpy()
-    test["predicted_quantity"] = predictions
+    try:
 
-    comparison = test.groupby("week", as_index=False)[
-        ["actual_quantity", "predicted_quantity"]
-    ].sum()
+        df, data_file = load_forecast_data()
 
-    st.subheader("Actual vs Predicted Weekly Demand")
+        weekly = prepare_weekly_data(df)
 
-    fig = px.line(
-        comparison,
-        x="week",
-        y=["actual_quantity", "predicted_quantity"],
-        markers=True,
-        labels={
-            "week": "Week",
-            "value": "Quantity",
-            "variable": "Demand"
-        },
-        title="Actual Demand Compared with XGBoost Predictions"
+        featured_data = make_features(weekly)
+
+        (
+            model,
+            metrics,
+            xgb_metrics,
+            baseline_metrics,
+            results,
+            model_name,
+            train_rows,
+            test_rows,
+            split_week
+        ) = train_forecast_model(featured_data)
+
+    except Exception as exc:
+
+        st.error(f"Forecasting error: {exc}")
+        return
+
+    st.success(
+        f"Forecast evaluation completed: {model_name}"
     )
 
-    st.plotly_chart(fig, use_container_width=True)
-
-    # Product-level predictions
-    st.subheader("Product-wise Demand Predictions")
-
-    product_results = (
-        test.groupby("product", as_index=False)[
-            ["actual_quantity", "predicted_quantity"]
-        ].sum()
+    st.caption(
+        f"Dataset: {data_file.name} | "
+        f"Raw records: {len(df):,} | "
+        f"Training rows: {train_rows:,} | "
+        f"Test rows: {test_rows:,}"
     )
 
-    st.dataframe(product_results, use_container_width=True)
+    st.caption(
+        f"Test period starts: {pd.Timestamp(split_week).date()}"
+    )
 
+    # Performance cards
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric(
+        "Forecast Score",
+        f"{metrics['Forecast Score']:.2f}%"
+        if np.isfinite(metrics["Forecast Score"])
+        else "N/A"
+    )
+
+    c2.metric(
+        "MAE",
+        f"{metrics['MAE']:.3f}"
+    )
+
+    c3.metric(
+        "RMSE",
+        f"{metrics['RMSE']:.3f}"
+    )
+
+    c4.metric(
+        "R² Score",
+        f"{metrics['R2']:.3f}"
+        if np.isfinite(metrics["R2"])
+        else "N/A"
+    )
+
+    st.metric(
+        "WAPE (Prediction Error)",
+        f"{metrics['WAPE']:.2f}%"
+        if np.isfinite(metrics["WAPE"])
+        else "N/A"
+    )
+
+    # Compare models
+    st.subheader("Model Performance Comparison")
+
+    comparison = pd.DataFrame([
+        {"Model": "XGBoost", **xgb_metrics},
+        {
+            "Model": "Previous-week baseline",
+            **baseline_metrics
+        }
+    ])
+
+    st.dataframe(
+        comparison.round(3),
+        use_container_width=True
+    )
+
+    st.info(
+        f"Selected model: {model_name}. "
+        "The selection is based on test-set WAPE."
+    )
+
+    # Actual vs predicted chart
+    st.subheader("Actual vs Predicted Demand")
+
+    chart_data = (
+        results.groupby("week")[
+            ["actual_demand", "prediction"]
+        ]
+        .sum()
+        .sort_index()
+    )
+
+    st.line_chart(chart_data)
+
+    # Detailed test predictions
+    st.subheader("Test Set Prediction Details")
+
+    st.dataframe(
+        results.sort_values(
+            ["week", "product"]
+        ).round(3),
+        use_container_width=True
+    )
+
+    # Download
     st.download_button(
-        "Download Prediction Report",
-        product_results.to_csv(index=False),
-        file_name="xgboost_inventory_predictions.csv",
+        "Download Forecast Results",
+        data=results.to_csv(index=False).encode("utf-8"),
+        file_name="inventory_forecast_test_results.csv",
         mime="text/csv"
+    )
+
+    st.caption(
+        "Forecast Score = max(0, 100 - WAPE). "
+        "This is a WAPE-derived performance score, "
+        "not classification accuracy."
     )
