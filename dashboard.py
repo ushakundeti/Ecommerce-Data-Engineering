@@ -660,4 +660,3 @@ else:
 
 render_inventory_forecast()
 
-
