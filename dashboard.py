@@ -145,54 +145,14 @@ div[data-baseweb="select"] > div {
 # 3. LOAD DATA
 # ==========================================
 
-
-# ==========================================
-# 3. LOAD DATA
-# ==========================================
-
 @st.cache_data
 def load_data():
 
     base_dir = Path(__file__).resolve().parent
 
-    possible_files = [
-        base_dir / "cleaned_ecommerce.csv",
-        base_dir / "output" / "cleaned_ecommerce.csv",
-        base_dir / "data" / "cleaned_ecommerce.csv",
-        base_dir / "ecommerce.csv"
-    ]
-
-    data_file = next(
-        (f for f in possible_files if f.is_file()),
-        None
-    )
-
-    if data_file is None:
-        raise FileNotFoundError(
-            "Dataset not found. Checked: "
-            + ", ".join(str(f) for f in possible_files)
-        )
+    data_file = base_dir / "output" / "cleaned_ecommerce.csv"
 
     df = pd.read_csv(data_file)
-
-    required_columns = [
-        "order_id",
-        "order_date",
-        "customer",
-        "product",
-        "category",
-        "quantity",
-        "total_sales",
-        "city"
-    ]
-
-    missing = [
-        col for col in required_columns
-        if col not in df.columns
-    ]
-
-    if missing:
-        raise ValueError(f"Missing columns: {missing}")
 
     df["order_date"] = pd.to_datetime(
         df["order_date"], errors="coerce"
@@ -206,31 +166,22 @@ def load_data():
         df["quantity"], errors="coerce"
     )
 
-    df["total_sales"] = df["total_sales"].fillna(0)
-    df["quantity"] = df["quantity"].fillna(0)
-
-    df = df.dropna(subset=["order_date"]).copy()
+    df = df.dropna(
+        subset=["order_date", "total_sales", "quantity"]
+    )
 
     df["month"] = df["order_date"].dt.strftime("%b %Y")
 
     return df
-
-
-# ==========================================
-# LOAD DATASET
-# ==========================================
-
+    
+# Load dataset
 try:
     df = load_data()
 
-    st.success(
-        f"Dataset loaded successfully! "
-        f"Total records: {len(df):,}"
-    )
-
 except Exception as e:
     st.error("Unable to load the sales dataset.")
-    st.exception(e)
+    st.warning("Check your cleaned_ecommerce.csv file.")
+    st.code(str(e))
     st.stop()
 
 if df.empty:
@@ -708,4 +659,3 @@ else:
     st.divider()
 
 render_inventory_forecast()
-
