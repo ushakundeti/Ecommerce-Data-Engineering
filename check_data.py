@@ -12,3 +12,4 @@ print("\\nFirst 5 records:")
 print(df.head())
 print("\\nColumn names:")
 print(df.columns.tolist())
+
