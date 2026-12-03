@@ -13,7 +13,11 @@ def render_inventory_forecast():
     st.header("🤖 XGBoost Inventory Demand Prediction")
 
     # Read the cleaned dataset
-    df = pd.read_csv("output/cleaned_ecommerce.csv")
+   from pathlib import Path
+   import pandas as pd
+
+   DATA_PATH = Path(__file__).resolve().parent / "output" / "cleaned_ecommerce.csv"
+   df = pd.read_csv(DATA_PATH)
 
     df["order_date"] = pd.to_datetime(df["order_date"], errors="coerce")
     df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce")
