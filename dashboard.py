@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 from pathlib import Path
+from inventory_forecasting import render_inventory_forecast
 
 # ==========================================
 # 1. PAGE CONFIGURATION
@@ -647,3 +648,6 @@ if LIVE_DB.exists():
         st.error(f"Unable to read SQLite database: {e}")
 else:
     st.info("Run live_data.py first to create your SQLite database.")
+    st.divider()
+
+render_inventory_forecast()
