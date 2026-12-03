@@ -145,13 +145,12 @@ div[data-baseweb="select"] > div {
 # 3. LOAD DATA
 # ==========================================
 
-
 @st.cache_data
 def load_data():
 
     base_dir = Path(__file__).resolve().parent
 
-    data_file = base_dir / "cleaned_ecommerce.csv"
+    data_file = base_dir / "output" / "cleaned_ecommerce.csv"
 
     df = pd.read_csv(data_file)
 
@@ -175,13 +174,14 @@ def load_data():
 
     return df
     
-# Load the dataset before creating sidebar filters
+# Load dataset
 try:
     df = load_data()
 
 except Exception as e:
     st.error("Unable to load the sales dataset.")
-    st.exception(e)
+    st.warning("Check your cleaned_ecommerce.csv file.")
+    st.code(str(e))
     st.stop()
 
 if df.empty:
@@ -191,40 +191,48 @@ if df.empty:
 
 
 
-
-
 # ==========================================
 # 4. SIDEBAR
 # ==========================================
 
-
-# Sidebar filters
 st.sidebar.title("🛍️ E-Commerce")
+st.sidebar.markdown("### Dashboard Menu")
+st.sidebar.divider()
+
 st.sidebar.markdown("### Filter Sales Data")
 
 cities = ["All Cities"] + sorted(
-    df["city"].dropna().astype(str).unique().tolist()
+    df["city"].dropna().unique().tolist()
 )
 
 categories = ["All Categories"] + sorted(
-    df["category"].dropna().astype(str).unique().tolist()
+    df["category"].dropna().unique().tolist()
 )
 
 months = sorted(
-    df["month"].dropna().unique().tolist()
+    df["month"].dropna().unique().tolist(),
+    key=lambda x: pd.to_datetime(x, format="%b %Y")
 )
 
+month_options = ["All Months"] + months
+
 selected_city = st.sidebar.selectbox(
-    "Choose City", cities
+    "Choose City",
+    cities
 )
 
 selected_category = st.sidebar.selectbox(
-    "Choose Category", categories
+    "Choose Category",
+    categories
 )
 
 selected_month = st.sidebar.selectbox(
-    "Choose Month", ["All Months"] + months
+    "Choose Month",
+    month_options
 )
+
+st.sidebar.divider()
+st.sidebar.caption("E-Commerce Sales Analytics")
 
 
 # ==========================================
@@ -651,3 +659,4 @@ else:
     st.divider()
 
 render_inventory_forecast()
+
