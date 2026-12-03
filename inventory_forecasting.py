@@ -1,3 +1,4 @@
+
 from pathlib import Path
 
 import numpy as np
@@ -507,3 +508,4 @@ def render_inventory_forecast():
         "This is a WAPE-derived performance score, "
         "not classification accuracy."
     )
+
