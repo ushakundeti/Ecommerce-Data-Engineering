@@ -145,14 +145,51 @@ div[data-baseweb="select"] > div {
 # 3. LOAD DATA
 # ==========================================
 
+
 @st.cache_data
 def load_data():
 
     base_dir = Path(__file__).resolve().parent
 
-    data_file = base_dir / "output" / "cleaned_ecommerce.csv"
+    # Check both possible dataset locations
+    possible_files = [
+        base_dir / "cleaned_ecommerce.csv",
+        base_dir / "output" / "cleaned_ecommerce.csv"
+    ]
+
+    data_file = next(
+        (file for file in possible_files if file.exists()),
+        None
+    )
+
+    if data_file is None:
+        raise FileNotFoundError(
+            "cleaned_ecommerce.csv not found. "
+            f"Checked: {[str(f) for f in possible_files]}"
+        )
 
     df = pd.read_csv(data_file)
+
+    required_columns = [
+        "order_date",
+        "total_sales",
+        "quantity",
+        "order_id",
+        "customer",
+        "product",
+        "category",
+        "city"
+    ]
+
+    missing = [
+        col for col in required_columns
+        if col not in df.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"Missing dataset columns: {missing}"
+        )
 
     df["order_date"] = pd.to_datetime(
         df["order_date"], errors="coerce"
@@ -173,6 +210,7 @@ def load_data():
     df["month"] = df["order_date"].dt.strftime("%b %Y")
 
     return df
+
     
 # Load dataset
 try:
